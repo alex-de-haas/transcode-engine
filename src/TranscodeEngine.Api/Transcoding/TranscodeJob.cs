@@ -28,6 +28,7 @@ internal sealed class TranscodeJob
     private double _fps;
     private double _speed;
     private double _outTimeSeconds;
+    private double? _videoTimeSeconds;
     private long _outputSize;
     private DateTimeOffset? _completedAt;
 
@@ -201,9 +202,9 @@ internal sealed class TranscodeJob
         }
     }
 
-    /// <summary>Parses one <c>key=value</c> line of ffmpeg's <c>-progress</c> output and folds it into the
-    /// live snapshot fields. Unknown keys are ignored.</summary>
-    public void ApplyProgressLine(string? line)
+    /// <summary>Parses one <c>key=value</c> line from ffmpeg progress or video packet stats.
+    /// Unknown keys are ignored.</summary>
+    public void ApplyProgressLine(string? line, double elapsedSeconds = 0)
     {
         if (string.IsNullOrEmpty(line))
         {
@@ -238,7 +239,16 @@ internal sealed class TranscodeJob
         {
             switch (key)
             {
-                case "out_time_us" or "out_time_ms" when long.TryParse(value, out var micros):
+                case "video_time" when double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) &&
+                    double.IsFinite(seconds) && seconds >= 0:
+                    // B-frames can arrive out of presentation order.
+                    _videoTimeSeconds = Math.Max(_videoTimeSeconds ?? 0, seconds);
+                    break;
+                case "progress" when _videoTimeSeconds is { } videoTime && elapsedSeconds > 0:
+                    _outTimeSeconds = videoTime;
+                    _speed = videoTime / elapsedSeconds;
+                    break;
+                case "out_time_us" or "out_time_ms" when _videoTimeSeconds is null && long.TryParse(value, out var micros):
                     // Both keys are microseconds in ffmpeg (out_time_ms is historically mislabeled).
                     _outTimeSeconds = micros / 1_000_000.0;
                     break;
@@ -249,7 +259,7 @@ internal sealed class TranscodeJob
                 case "total_size" when _sizeProbePaths is null && long.TryParse(value, out var size):
                     _outputSize = size;
                     break;
-                case "speed":
+                case "speed" when _videoTimeSeconds is null:
                     var trimmed = value.TrimEnd('x', ' ');
                     if (double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var speed))
                     {

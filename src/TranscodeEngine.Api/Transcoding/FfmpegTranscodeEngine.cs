@@ -51,6 +51,7 @@ public sealed partial class FfmpegTranscodeEngine : ITranscodeEngine, IHostedSer
     // encode. Lazy so a host that never runs a 10-bit job never spawns it, and cached because the answer is
     // a property of the driver, not of the job.
     private readonly Lazy<bool> _vaapiTenBitSupported;
+    private readonly Lazy<Task<bool>> _videoProgressSupported;
 
     private CancellationTokenSource? _cts;
     private Task[] _workers = [];
@@ -60,6 +61,7 @@ public sealed partial class FfmpegTranscodeEngine : ITranscodeEngine, IHostedSer
         _settings = settings;
         _logger = logger;
         _vaapiTenBitSupported = new Lazy<bool>(ProbeVaapiTenBitSupport, LazyThreadSafetyMode.ExecutionAndPublication);
+        _videoProgressSupported = new Lazy<Task<bool>>(ProbeVideoProgressSupportAsync);
     }
 
     public event EventHandler<string>? JobStarted;
@@ -475,11 +477,6 @@ public sealed partial class FfmpegTranscodeEngine : ITranscodeEngine, IHostedSer
             RedirectStandardError = true,
             UseShellExecute = false,
         };
-        foreach (var arg in BuildArguments(job, hardware, tempPaths))
-        {
-            psi.ArgumentList.Add(arg);
-        }
-
         foreach (var directory in outputPaths.Select(path => Path.GetDirectoryName(path) ?? ".").Distinct(StringComparer.Ordinal))
         {
             Directory.CreateDirectory(directory);
@@ -488,24 +485,40 @@ public sealed partial class FfmpegTranscodeEngine : ITranscodeEngine, IHostedSer
         var stderrTail = new StderrTail();
         try
         {
+            var request = job.Request;
+            var trackVideoProgress = !request.CopyVideo && !request.IsExtraction && !request.IsJoin &&
+                await _videoProgressSupported.Value.WaitAsync(cancellationToken);
+            foreach (var arg in BuildArguments(job, hardware, tempPaths, trackVideoProgress))
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
             if (job.Request.IsJoin)
             {
                 var parts = job.JoinParts!;
                 foreach (var part in parts) part.RequireUnchanged();
                 await File.WriteAllTextAsync(job.JoinListPath, JoinMediaInfo.ConcatList(job.Request.JoinPaths!, parts), cancellationToken);
                 await File.WriteAllTextAsync(job.JoinMetadataPath, JoinMediaInfo.Metadata(parts), cancellationToken);
-                if (job.CancelRequested) { job.Complete(JobState.Cancelled); return; }
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (job.CancelRequested)
+            {
+                job.Complete(JobState.Cancelled);
+                return;
+            }
+
             using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
 
             // Watchdog: reset on every progress line; if ffmpeg goes silent for NoProgressTimeout the linked
             // token cancels the wait and we kill it. Linked to the worker token so shutdown still cancels too.
             using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
+            var elapsed = new Stopwatch();
             process.ErrorDataReceived += (_, e) => stderrTail.Append(e.Data);
             process.OutputDataReceived += (_, e) =>
             {
-                job.ApplyProgressLine(e.Data);
+                job.ApplyProgressLine(e.Data, elapsed.Elapsed.TotalSeconds);
                 if (e.Data is not null)
                 {
                     try { watchdog.CancelAfter(NoProgressTimeout); }
@@ -513,6 +526,7 @@ public sealed partial class FfmpegTranscodeEngine : ITranscodeEngine, IHostedSer
                 }
             };
 
+            elapsed.Start();
             if (!process.Start())
             {
                 throw new InvalidOperationException("ffmpeg failed to start.");
@@ -759,7 +773,8 @@ public sealed partial class FfmpegTranscodeEngine : ITranscodeEngine, IHostedSer
     /// An optional downscale is applied with the GPU scaler on VAAPI and the CPU <c>scale</c> filter
     /// elsewhere. Audio and (for Matroska outputs) subtitle/attachment
     /// streams are copied — all of them, or the explicitly selected subset — so nothing is silently dropped.</summary>
-    internal List<string> BuildArguments(TranscodeJob job, TranscodeHardware hardware, IReadOnlyList<string>? destinations = null)
+    internal List<string> BuildArguments(
+        TranscodeJob job, TranscodeHardware hardware, IReadOnlyList<string>? destinations = null, bool trackVideoProgress = false)
     {
         var request = job.Request;
         if (request.IsJoin)
@@ -905,6 +920,12 @@ public sealed partial class FfmpegTranscodeEngine : ITranscodeEngine, IHostedSer
         if (keepSubtitles)
         {
             AddMetadataOverrides(args, "s", subtitles, request.MetadataOverrides);
+        }
+
+        // Overall mux progress can trail the video by minutes when a copied subtitle track is sparse.
+        if (trackVideoProgress && !request.CopyVideo)
+        {
+            args.AddRange(["-stats_mux_pre:v:0", "pipe:1", "-stats_mux_pre_fmt:v:0", "video_time={t}"]);
         }
 
         args.Add("-progress");
@@ -1276,6 +1297,48 @@ public sealed partial class FfmpegTranscodeEngine : ITranscodeEngine, IHostedSer
         hardware == TranscodeHardware.Vaapi &&
         !request.CopyVideo &&
         UsesTenBitVaapiUpload(request.VideoCodec, sourcePixelFormat);
+
+    private async Task<bool> ProbeVideoProgressSupportAsync()
+    {
+        // Older FFmpeg binaries reject the stats flags, so check the configured executable once.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo(_settings.FfmpegPath)
+            {
+                ArgumentList = { "-hide_banner", "-h", "long" },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            },
+        };
+        try
+        {
+            if (!process.Start())
+            {
+                return false;
+            }
+
+            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+            await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(timeout.Token));
+            var help = await stdout;
+            return process.ExitCode == 0 &&
+                help.Contains("-stats_mux_pre_fmt", StringComparison.Ordinal) &&
+                (help.Contains("-stats_mux_pre[", StringComparison.Ordinal) ||
+                 help.Contains("-stats_mux_pre ", StringComparison.Ordinal));
+        }
+        catch (OperationCanceledException)
+        {
+            TryKillProcess(process);
+        }
+        catch (Exception exception) when (exception is Win32Exception or InvalidOperationException or IOException)
+        {
+            _logger.LogDebug(exception, "Could not check whether FFmpeg reports per-video progress.");
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Asks the host's own VAAPI encoder whether it can do HEVC Main 10, by encoding a few frames of

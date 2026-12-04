@@ -1,6 +1,6 @@
 ---
 created: 2026-07-03
-updated: 2026-09-04
+updated: 2026-12-04
 summary: The ffmpeg engine wrapper, its worker pool, in-memory job state and event mapping.
 ---
 
@@ -174,7 +174,11 @@ semantics). The non-obvious parts:
 
 - **`out_time_us` / `out_time_ms`** are both microseconds in ffmpeg (`out_time_ms` is
   historically mislabeled), so both map to `out_time` seconds.
-- **`speed`** has its trailing `x` stripped (`2.5x` → `2.5`).
+- Video re-encodes use the newest primary video packet timestamp and elapsed process time for
+  progress, speed, and ETA when FFmpeg supports `-stats_mux_pre`. Sparse copied subtitle
+  packets can leave the overall mux timestamp far behind the actual video position.
+- Other jobs and older FFmpeg binaries use the overall mux timestamp and the reported
+  `speed`, with its trailing `x` stripped (`2.5x` → `2.5`).
 - **`percentComplete`** is `out_time / duration` (clamped 0–100); with an unknown
   duration it is `0` until the job completes, then `100`.
 - **ETA** is `(duration − out_time) / speed`, but `null` unless the job is running

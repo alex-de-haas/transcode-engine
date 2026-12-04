@@ -72,6 +72,49 @@ public sealed class FfmpegTranscodeEngineTests
         Assert.Equal("/out/movie - HEVC.mkv", args[^1]);
     }
 
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public void BuildArguments_TracksVideoPacketsOnlyForSupportedEncodes(bool supported, bool copyVideo, bool expected)
+    {
+        var args = Engine().BuildArguments(JobWith(copyVideo: copyVideo), TranscodeHardware.None, trackVideoProgress: supported);
+
+        Assert.Equal(expected ? "pipe:1" : null, ValueAfter(args, "-stats_mux_pre:v:0"));
+        Assert.Equal(expected ? "video_time={t}" : null, ValueAfter(args, "-stats_mux_pre_fmt:v:0"));
+        Assert.Equal("pipe:1", ValueAfter(args, "-progress"));
+    }
+
+    [Fact]
+    public void VideoPacketProgress_OverridesLaggingMuxTimeAndIgnoresReorderedPackets()
+    {
+        var job = new TranscodeJob("sparse-subtitles", JobWith().Request, durationSeconds: 100);
+        job.Start(TranscodeHardware.Amf);
+
+        job.ApplyProgressLine("out_time_us=2000000");
+        job.ApplyProgressLine("speed=0.25x");
+        job.ApplyProgressLine("progress=continue", elapsedSeconds: 10);
+        Assert.Equal(2, job.ToSnapshot().PercentComplete);
+        Assert.Equal(0.25, job.ToSnapshot().Speed);
+
+        job.ApplyProgressLine("video_time=32.5");
+        job.ApplyProgressLine("video_time=32.4");
+        job.ApplyProgressLine("video_time=inf");
+        job.ApplyProgressLine("out_time_ms=2000000");
+        job.ApplyProgressLine("speed=0.25x");
+        job.ApplyProgressLine("progress=continue", elapsedSeconds: 10);
+
+        var snapshot = job.ToSnapshot();
+        Assert.Equal(32.5, snapshot.PercentComplete);
+        Assert.Equal(3.25, snapshot.Speed);
+        Assert.Equal(20.8, snapshot.EtaSeconds);
+
+        job.Complete(JobState.Completed);
+        Assert.Equal(100, job.ToSnapshot().PercentComplete);
+        Assert.Equal(0, job.ToSnapshot().Speed);
+        Assert.Null(job.ToSnapshot().EtaSeconds);
+    }
+
     [Fact]
     public void BuildArguments_MapsPrimaryVideoAndAllAudio()
     {
